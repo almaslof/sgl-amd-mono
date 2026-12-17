@@ -66,6 +66,34 @@ def _ptr(t: torch.Tensor) -> int:
     return t.data_ptr()
 
 
+def _cache_compiled_launch(launch, *, disable_slp=False):
+    """Reuse the FlyDSL specialization for one runner, width and layer kind."""
+    import inspect
+
+    import flydsl.compiler as flyc
+
+    # 0.4.2 already skips tracing on cache hits. Its compile() can also
+    # launch the kernel, so calling the result would run the layer twice.
+    if "compile_only" not in inspect.signature(flyc.compile).parameters:
+        return launch
+
+    # FlyDSL 0.5.5 on gfx950 spills 24–32 VGPRs per thread for TP4 width 4.
+    # Scope the LLVM option to this specialization. Leave prefill unchanged.
+    compile_fn = flyc.compile
+    if disable_slp:
+        compile_fn = flyc.compile[{"llvm_options": {"vectorize-slp": False}}]
+    compiled = None
+
+    def dispatch(*args):
+        nonlocal compiled
+        if compiled is None:
+            # 0.5.5 retraces ordinary JIT calls even on an artifact cache hit.
+            compiled = compile_fn(launch, *args, compile_only=True)
+        compiled(*args)
+
+    return dispatch
+
+
 def _variant(kind):
     from sgl_amd_mono.mistral_large4.gfx950.runtime.variants import load_variant
 
@@ -285,7 +313,7 @@ class Ml4Runner:
         key = (rows, kind)
         if key not in self.launch:
             v, inter, with_indexer, cp = self.specs[key]
-            self.launch[key] = v.op.build_ml4_monokernel(
+            launch = v.op.build_ml4_monokernel(
                 **self.build_kwargs,
                 S=rows,
                 inter=inter,
@@ -295,10 +323,13 @@ class Ml4Runner:
                 shared_indices=kind == W.LayerKind.ROPE_SHARED,
                 fault_offset=self.fault_offset,
             )
+            self.launch[key] = _cache_compiled_launch(
+                launch, disable_slp=self.npes == 4 and rows == 4
+            )
         return self.launch[key]
 
     def compile_all(self) -> None:
-        """Every width's launchers, so no FlyDSL compile runs inside graph capture."""
+        """Build launchers. The first warmup call supplies the runtime arguments."""
         for w in self.widths:
             for kind in sorted(set(self.kinds)):
                 self.launcher(w, kind)
@@ -365,7 +396,7 @@ class Ml4Runner:
             _ptr(self.step),
             self.rank,
             i - 1,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def end_step(self) -> None:
